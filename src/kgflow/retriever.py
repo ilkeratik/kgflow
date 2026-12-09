@@ -1,0 +1,293 @@
+"""Hybrid GraphRAG retriever + token-budgeted context packer.
+
+Pipeline per task:
+  1. Three retrieval channels over the same :Knowledge nodes
+       a. dense vector   (local FastEmbed / pluggable)       -> semantic recall
+       b. BM25 full-text (identifier-subtoken aware)          -> lexical precision
+       c. exact symbol   (identifiers parsed from the task)   -> zero-miss for named code
+  2. Reciprocal Rank Fusion (k=60) with per-type priors.
+  3. Graph expansion (1-2 hops over CALLS/INHERITS/MEMBER_OF/MENTIONS/...) with
+     distance decay -> neighbours become cheap *skeletons* (signatures / headings).
+  4. Rule activation: high-priority rules + rules GOVERNING touched files +
+     semantically relevant rules/skills + verified Lessons.
+  5. Greedy utility-per-token knapsack packing with full -> skeleton
+     degradation, containment de-duplication, and per-item provenance tags.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from kgflow.config import KGFlowConfig
+from kgflow.embedder import Embedder
+from kgflow.graph import GraphStore
+from kgflow.models import BlastRadiusItem, ContextPack, PackedItem, estimate_tokens
+
+RRF_K = 60
+TYPE_PRIOR = {"Symbol": 1.0, "DocSection": 0.9, "Rule": 0.85, "Lesson": 1.05, "Commit": 0.55}
+_IDENT_RE = re.compile(r"`([^`]+)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|[a-z]+_[a-z_0-9]+|[a-z]+[A-Z]\w*|[A-Z][a-z]+[A-Z]\w*)\b")
+
+
+def extract_identifiers(text: str) -> list[str]:
+    out: set[str] = set()
+    for m in _IDENT_RE.finditer(text):
+        tok = (m.group(1) or m.group(2) or "").strip().removesuffix("()")
+        if tok and len(tok) >= 3 and " " not in tok:
+            out.add(tok)
+            if "." in tok:
+                out.add(tok.split(".")[-1])
+    return sorted(out)
+
+
+def node_type(labels: list[str]) -> str:
+    for l in ("Symbol", "DocSection", "Rule", "Lesson", "Commit"):
+        if l in labels:
+            return l
+    return labels[0] if labels else "Node"
+
+
+def provenance_tag(n: dict[str, Any]) -> str:
+    return f"ref: {n['id']}"
+
+
+def render(n: dict[str, Any], mode: str) -> tuple[str, str, str]:
+    """Return (title, content, span) for a node in full or skeleton mode."""
+    t = node_type(n["labels"])
+    if t == "Symbol":
+        span = f"L{n.get('start_line')}-L{n.get('end_line')}"
+        title = f"{n.get('qualified_name')} ({n.get('file_path')}:{span})"
+        if mode == "full":
+            lang = n.get("file_path", "").rsplit(".", 1)[-1]
+            body = f"```{lang}\n# {n.get('file_path')}:{span}\n{n.get('content', '')}\n```"
+        else:
+            doc = (n.get("docstring") or "").strip().splitlines()
+            doc1 = f" — {doc[0][:110]}" if doc else ""
+            body = f"{n.get('signature')} [{n.get('file_path')}:{span}]{doc1}"
+        return title, body, span
+    if t == "DocSection":
+        title = n.get("title") or n.get("heading", "")
+        if mode == "full":
+            return title, n.get("content", ""), f"#{n.get('anchor')}"
+        first = " ".join((n.get("content") or "").split("\n\n")[1:2])[:220]
+        return title, f"{n.get('doc_path')} § {n.get('heading')}: {first}", f"#{n.get('anchor')}"
+    if t == "Rule":
+        return n.get("title", ""), n.get("content", "") if mode == "full" else (n.get("content", "")[:240] + " …"), ""
+    if t == "Lesson":
+        anti = f"\n- Anti-pattern: {n['anti_pattern']}" if n.get("anti_pattern") else ""
+        return "Verified Lesson", f"- Insight: {n.get('insight')}{anti}\n- Evidence: {', '.join(n.get('evidence_refs') or [])}", ""
+    if t == "Commit":
+        files = ", ".join((n.get("files") or [])[:8])
+        body = f"{n.get('subject')}\n{(n.get('body') or '')[:600]}\nfiles: {files}" if mode == "full" else f"{n.get('subject')} (files: {files})"
+        return n.get("title", ""), body, ""
+    return n.get("title", n["id"]), n.get("content", ""), ""
+
+
+@dataclass
+class Retriever:
+    cfg: KGFlowConfig
+    store: GraphStore
+    embedder: Embedder
+
+    # ---------------------------------------------------------------- search
+    def hybrid_search(self, query: str, k: int = 20, labels: list[str] | None = None) -> list[tuple[str, float, dict[str, float]]]:
+        vec = self.embedder.embed_query(query)
+        channels: dict[str, list[dict[str, Any]]] = {
+            "vector": self.store.vector_search(vec, k=k * 2, labels=labels),
+            "bm25": self.store.fulltext_search(query, k=k * 2, labels=labels),
+        }
+        idents = extract_identifiers(query)
+        if idents and (labels is None or "Symbol" in labels):
+            channels["exact"] = self.store.exact_symbols(idents)
+
+        fused: dict[str, float] = {}
+        detail: dict[str, dict[str, float]] = {}
+        weights = {"vector": 1.0, "bm25": 0.9, "exact": 1.6}
+        for ch, rows in channels.items():
+            for rank, row in enumerate(rows):
+                fused[row["id"]] = fused.get(row["id"], 0.0) + weights[ch] / (RRF_K + rank + 1)
+                detail.setdefault(row["id"], {})[ch] = round(float(row.get("score", 1.0)), 4)
+        if not fused:
+            return []
+        nodes = self.store.nodes_by_ids(list(fused))
+        scored = []
+        for nid, s in fused.items():
+            n = nodes.get(nid)
+            if not n:
+                continue
+            prior = TYPE_PRIOR.get(node_type(n["labels"]), 0.8)
+            scored.append((nid, s * prior, detail[nid]))
+        scored.sort(key=lambda x: x[1], reverse=True)
+        top = scored[0][1]
+        return [(nid, round(s / top, 4), d) for nid, s, d in scored[:k]]
+
+    # ---------------------------------------------------------------- context pack
+    def build_context(self, task: str, token_budget: int | None = None, focus_paths: list[str] | None = None,
+                      k: int = 24, hops: int = 2) -> ContextPack:
+        budget = int(token_budget or self.cfg.default_token_budget)
+        hits = self.hybrid_search(task, k=k)
+        seed_scores = {nid: s for nid, s, _ in hits}
+
+        # Focus paths: boost symbols/sections living in those files
+        if focus_paths:
+            rows = self.store.q(
+                "MATCH (n:Knowledge {project_id:$pid}) WHERE n.source_path IN $paths AND (n:Symbol OR n:DocSection) "
+                "RETURN n.id AS id LIMIT 60", pid=self.cfg.project_id, paths=focus_paths)
+            for r in rows:
+                seed_scores[r["id"]] = max(seed_scores.get(r["id"], 0.0), 0.0) + 0.35
+
+        content_seeds = [nid for nid in seed_scores]
+        nb_rows = self.store.neighbors(content_seeds[:12], hops=hops, limit=80)
+        neighbor_scores: dict[str, float] = {}
+        neighbor_rel: dict[str, list[str]] = {}
+        for r in nb_rows:
+            base = seed_scores.get(r["seed"], 0.3)
+            score = base * (0.55 ** r["dist"])
+            if score > neighbor_scores.get(r["id"], 0):
+                neighbor_scores[r["id"]] = score
+                neighbor_rel[r["id"]] = r["rels"]
+
+        all_ids = list(set(seed_scores) | set(neighbor_scores))
+        nodes = self.store.nodes_by_ids(all_ids)
+
+        def is_meta(nid: str) -> bool:
+            n = nodes.get(nid, {})
+            return "Rule" in n.get("labels", []) and (n.get("priority") or 0) <= 1
+
+        for nid in [x for x in seed_scores if is_meta(x)]:
+            seed_scores.pop(nid)
+        for nid in [x for x in neighbor_scores if is_meta(x)]:
+            neighbor_scores.pop(nid)
+
+        # Rule activation: relevance-ranked (task-specific rule search) + always-on + governing + lessons
+        touched_files = sorted({n.get("source_path") for nid, n in nodes.items() if nid in seed_scores and n.get("source_path")})
+        rule_rel: dict[str, float] = {nid: s for nid, s, _ in self.hybrid_search(task, k=12, labels=["Rule"])}
+        for nid in self.store.rules_governing(touched_files):
+            rule_rel[nid] = max(rule_rel.get(nid, 0.0), 0.6)
+        for nid in self.store.priority_rules(8):
+            rule_rel.setdefault(nid, 0.05)
+        for nid, s, _ in self.hybrid_search(task, k=6, labels=["Lesson"]):
+            if s > 0.3:
+                rule_rel[nid] = s + 0.5  # verified lessons outrank generic rules
+        for nid in list(seed_scores):
+            if "Rule" in nodes.get(nid, {}).get("labels", []):
+                rule_rel[nid] = max(rule_rel.get(nid, 0.0), seed_scores[nid])
+        missing = [r for r in rule_rel if r not in nodes]
+        nodes.update(self.store.nodes_by_ids(missing))
+        rule_ids = {r for r in rule_rel if r in nodes and not is_meta(r)}
+
+        # Raw-equivalent baseline: what naive "open every touched file" would cost
+        raw_files = self.store.files_for_nodes(all_ids + list(rule_ids))
+        raw_equiv = sum(raw_files.values()) or 1
+
+        used = 0
+        pack = ContextPack(task=task, project_id=self.cfg.project_id, token_budget=budget, tokens_used=0,
+                           raw_equivalent_tokens=raw_equiv, compression_ratio=1.0)
+
+        def make_item(nid: str, mode: str, score: float) -> PackedItem:
+            n = nodes[nid]
+            title, content, span = render(n, mode)
+            return PackedItem(
+                node_id=nid, node_type=node_type(n["labels"]), representation=mode,  # type: ignore[arg-type]
+                path=n.get("source_path") or n.get("file_path") or n.get("doc_path") or "", span=span,
+                sha256=n.get("sha256", ""), score=round(score, 4), token_cost=estimate_tokens(content) + 12,
+                title=title, content=content, provenance_tag=provenance_tag(n), relations=neighbor_rel.get(nid, []),
+            )
+
+        # 1) Rules first (capped at 30% budget), ranked by task relevance then priority, de-duplicated by sha
+        rule_budget = int(budget * 0.30)
+        seen_sha: set[str] = set()
+        ranked_rules = sorted(rule_ids, key=lambda r: -(rule_rel.get(r, 0.0) + 0.02 * (nodes[r].get("priority") or 5)))
+        for rid in ranked_rules:
+            sha = nodes[rid].get("sha256") or rid
+            if sha in seen_sha:
+                continue
+            item = make_item(rid, "full", rule_rel.get(rid, 0.0))
+            if used + item.token_cost > rule_budget:
+                item = make_item(rid, "skeleton", item.score)
+                if used + item.token_cost > rule_budget:
+                    continue
+            seen_sha.add(sha)
+            pack.active_rules.append(item)
+            used += item.token_cost
+
+        # 2) Primary content: utility-per-token greedy with full->skeleton degradation
+        primary = sorted(
+            ((nid, s) for nid, s in seed_scores.items() if nid in nodes and nid not in rule_ids),
+            key=lambda x: x[1], reverse=True,
+        )
+        included_full_symbols: set[str] = set()
+        skeleton_reserve = int(budget * 0.12)
+        for nid, s in primary:
+            n = nodes[nid]
+            parent = n.get("parent_symbol_id")
+            if parent and parent in included_full_symbols:
+                continue  # already contained in its parent's full body
+            full = make_item(nid, "full", s)
+            is_class = full.node_type == "Symbol" and n.get("kind") in ("class", "interface")
+            # A full class subsumes members already packed -> refund their tokens first
+            refund = 0
+            if is_class:
+                members = [i for i in pack.primary_context + pack.dependency_skeletons
+                           if nodes.get(i.node_id, {}).get("parent_symbol_id") == nid]
+                refund = sum(i.token_cost for i in members)
+            remaining = budget - skeleton_reserve - used + refund
+            if full.token_cost <= remaining and (s >= 0.35 or full.token_cost < 400):
+                if is_class and refund:
+                    member_ids = {i.node_id for i in members}
+                    pack.primary_context = [i for i in pack.primary_context if i.node_id not in member_ids]
+                    pack.dependency_skeletons = [i for i in pack.dependency_skeletons if i.node_id not in member_ids]
+                    used -= refund
+                pack.primary_context.append(full)
+                used += full.token_cost
+                if is_class:
+                    included_full_symbols.add(nid)
+            else:
+                skel = make_item(nid, "skeleton", s)
+                if skel.token_cost <= budget - used:
+                    pack.dependency_skeletons.append(skel)
+                    used += skel.token_cost
+
+        # 3) Graph neighbours as skeletons
+        for nid, s in sorted(neighbor_scores.items(), key=lambda x: x[1], reverse=True):
+            if nid not in nodes or nid in rule_ids or nid in seed_scores:
+                continue
+            if nodes[nid].get("parent_symbol_id") in included_full_symbols:
+                continue
+            skel = make_item(nid, "skeleton", s)
+            if used + skel.token_cost > budget:
+                continue
+            pack.dependency_skeletons.append(skel)
+            used += skel.token_cost
+
+        # 4) Blast radius for primary symbols (metadata only, cheap)
+        prim_syms = [i.node_id for i in pack.primary_context if i.node_type == "Symbol"][:8]
+        for r in self.store.blast_radius(prim_syms, limit=15):
+            pack.blast_radius.append(BlastRadiusItem(symbol_id=r["id"], qualified_name=r["qname"], file_path=r["file"],
+                                                     span=f"L{r['sl']}-L{r['el']}", relation=r["relation"]))
+            used += 14
+
+        pack.tokens_used = used
+        pack.compression_ratio = round(raw_equiv / max(used, 1), 2)
+        return pack
+
+    # ---------------------------------------------------------------- symbol lookup
+    def symbol_detail(self, name: str) -> dict[str, Any]:
+        rows = self.store.q(
+            """
+            MATCH (s:Symbol {project_id:$pid}) WHERE s.name = $n OR s.qualified_name = $n OR s.qualified_name ENDS WITH '.' + $n
+            OPTIONAL MATCH (s)-[:CALLS]->(callee:Symbol)
+            OPTIONAL MATCH (caller:Symbol)-[:CALLS]->(s)
+            OPTIONAL MATCH (doc:DocSection)-[:MENTIONS]->(s)
+            OPTIONAL MATCH (rule:Rule)-[:MENTIONS]->(s)
+            RETURN s {.id, .qualified_name, .kind, .file_path, .start_line, .end_line, .signature, .docstring, .content, .sha256} AS symbol,
+                   collect(DISTINCT callee.qualified_name)[..20] AS calls,
+                   collect(DISTINCT caller.qualified_name)[..20] AS called_by,
+                   collect(DISTINCT doc.id)[..10] AS documented_in,
+                   collect(DISTINCT rule.id)[..10] AS governed_by
+            LIMIT 5
+            """,
+            pid=self.cfg.project_id, n=name,
+        )
+        return {"matches": rows, "found": bool(rows)}
