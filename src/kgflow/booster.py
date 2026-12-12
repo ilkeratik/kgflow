@@ -193,13 +193,22 @@ class Booster:
             report = ingestor.run(only_paths=[p.target_path], with_git=False).as_dict()
         return {"applied": True, "target": p.target_path, "reingest": report}
 
-    def reject_boost(self, proposal_id: str) -> dict[str, Any]:
+    def reject_boost(self, proposal_id: str, reason: str = "") -> dict[str, Any]:
         f, p = self._load(proposal_id)
         p.status = "rejected"
         f.write_text(p.model_dump_json(indent=2), encoding="utf-8")
         if p.lesson_id:
             self.store.q("MATCH (l:Lesson {id:$id}) SET l.status='archived'", id=p.lesson_id)
-        return {"rejected": True}
+        ledger = self.cfg.project_root / "evals/rejected-proposals.md"
+        logged = False
+        if ledger.is_file():
+            date_str = _now()[:10]
+            clean_title = p.title.replace("|", "/").replace("\n", " ").strip()
+            clean_reason = (reason or f"Rejected kgflow boost `{proposal_id}` during human review.").replace("|", "/").replace("\n", " ").strip()
+            with ledger.open("a", encoding="utf-8") as fh:
+                fh.write(f"| {date_str} | {clean_title} | {clean_reason} |\n")
+            logged = True
+        return {"rejected": True, "logged_to_rejected_proposals": logged}
 
     # ---------------------------------------------------------------- audit
     def audit_skills(self) -> dict[str, Any]:

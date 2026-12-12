@@ -47,13 +47,16 @@ def _platform_for(rel: Path) -> str:
 def discover_instruction_files(root: Path, ignore_dirs: frozenset[str]) -> list[Path]:
     found: set[Path] = set()
     globs = [
-        ".kilo/skills/*/SKILL.md", ".kilo/rules/**/*.md", ".kilocode/rules/**/*.md",
-        ".kilocode/skills/*/SKILL.md", ".kilocode/workflows/*.md", ".kilo/commands/*.md",
-        ".agents/skills/*/SKILL.md", ".agents/state/PLAN.md",
+        ".kilo/skills/*/SKILL.md", ".kilo/rules/**/*.md", ".kilo/agents/*.md", ".kilo/commands/*.md",
+        ".kilocode/rules/**/*.md", ".kilocode/skills/*/SKILL.md", ".kilocode/workflows/*.md",
+        ".agents/skills/*/SKILL.md", ".agents/agents/*.md", ".agents/state/PLAN.md",
         ".claude/skills/*/SKILL.md", ".gemini/skills/*/SKILL.md",
         ".cursor/rules/**/*.mdc", ".roo/rules*/**/*.md", ".clinerules", ".cursorrules",
         "CONSTRAINTS.md", "docs/GLOSSARY.md", "GLOSSARY.md", "PLAN.md",
+        "evals/rejected-proposals.md",
     ]
+    if (root / "plugin.json").is_file():
+        globs.extend(["skills/*/SKILL.md", "agents/*.md", "rules/*.md"])
     for g in globs:
         found.update(p for p in root.glob(g) if p.is_file())
     for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONSTRAINTS.md"):

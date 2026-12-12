@@ -217,9 +217,10 @@ def boost_apply(proposal_id: str, project: Optional[Path] = ProjectOpt) -> None:
 
 
 @boost_app.command("reject")
-def boost_reject(proposal_id: str, project: Optional[Path] = ProjectOpt) -> None:
+def boost_reject(proposal_id: str, reason: str = typer.Option("", "--reason", "-r", help="Why rejected (logged to evals/rejected-proposals.md if present)"),
+                 project: Optional[Path] = ProjectOpt) -> None:
     e = _engine(project)
-    out.print_json(json.dumps(e.booster.reject_boost(proposal_id)))
+    out.print_json(json.dumps(e.booster.reject_boost(proposal_id, reason=reason)))
     e.close()
 
 
