@@ -55,6 +55,19 @@ kgflow init --platforms kilocode,agents      # add claude,cursor,vscode as neede
 Embeddings run locally with FastEmbed (`BAAI/bge-small-en-v1.5`, ONNX, CPU). You can switch to any OpenAI-compatible
 endpoint (`KGFLOW_EMBEDDING_BACKEND=openai`), or use `hash` for fully air-gapped runs. See `.env.example`.
 
+### Antigravity Plugin (`agy` & App)
+`kgflow` ships as a native **Antigravity v1 plugin** (`plugin.json`, `mcp_config.json`, `skills/kgflow-grounded-loop/`, `rules/AGENTS.md`):
+
+```bash
+# Install the CLI + MCP binary (so `kgflow-mcp` is on PATH) and start Neo4j
+uv tool install git+https://github.com/ilkeratik/kgflow.git
+docker compose up -d
+
+# Install as an Antigravity plugin (CLI) — or in Antigravity App: Customizations -> Plugins -> + Install from URL
+agy plugin install https://github.com/ilkeratik/kgflow
+agy plugin install https://github.com/ilkeratik/agent-harness-kit   # recommended companion harness plugin
+```
+
 ### Kilo Code
 `kgflow init --platforms kilocode` creates:
 - `.kilo/skills/kgflow-grounded-loop/SKILL.md`: the loop protocol. The agent loads it based on its description.

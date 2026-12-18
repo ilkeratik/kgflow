@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kgflow": {
+      "command": "kgflow-mcp",
+      "args": []
+    }
+  }
+}
