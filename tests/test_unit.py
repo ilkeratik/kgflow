@@ -134,5 +134,30 @@ def test_personalized_pagerank_and_freshness_pack():
     assert "rrf+ppr" in md
     assert "STALE (1 modified since ingest" in md
     assert "Grounding reminder" in md
+    assert "S-" in md  # compact short_ref rendered instead of verbose sym: id
+
+
+def test_short_ref_and_map_roundtrip(tmp_path: Path):
+    from kgflow.config import KGFlowConfig
+    from kgflow.models import short_ref
+    from kgflow.retriever import load_ref_map, save_ref_map
+
+    cfg = KGFlowConfig(project_root=tmp_path)
+    ids = [
+        "sym:proj:123456:src/a.py::a.foo",
+        "sec:proj:123456:docs/arch.md#intro-0",
+        "rule:proj:123456:CONSTRAINTS.md#0",
+        "lesson:proj:123456:abc",
+    ]
+    refs = [short_ref(i) for i in ids]
+    assert [r.split("-")[0] for r in refs] == ["S", "D", "R", "L"]
+    assert all(len(r) == 10 for r in refs)
+    assert short_ref(ids[0]) == refs[0]  # deterministic
+
+    save_ref_map(cfg, ids)
+    loaded = load_ref_map(cfg)
+    for r, full in zip(refs, ids):
+        assert loaded[r] == full
+
 
 

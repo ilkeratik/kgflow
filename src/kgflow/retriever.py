@@ -16,6 +16,7 @@ Pipeline per task:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -23,7 +24,38 @@ from typing import Any
 from kgflow.config import KGFlowConfig
 from kgflow.embedder import Embedder
 from kgflow.graph import GraphStore
-from kgflow.models import BlastRadiusItem, ContextPack, PackedItem, estimate_tokens, sha256_text
+from kgflow.models import BlastRadiusItem, ContextPack, PackedItem, estimate_tokens, sha256_text, short_ref
+
+
+def _ref_map_path(cfg: KGFlowConfig):
+    cfg.ensure_dirs()
+    return cfg.cache_dir / "refs.json"
+
+
+def save_ref_map(cfg: KGFlowConfig, node_ids: list[str]) -> None:
+    if not node_ids:
+        return
+    p = _ref_map_path(cfg)
+    mapping: dict[str, str] = {}
+    if p.is_file():
+        try:
+            mapping = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            mapping = {}
+    for nid in node_ids:
+        mapping[short_ref(nid)] = nid
+    p.write_text(json.dumps(mapping), encoding="utf-8")
+
+
+def load_ref_map(cfg: KGFlowConfig) -> dict[str, str]:
+    p = _ref_map_path(cfg)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
 
 RRF_K = 60
 TYPE_PRIOR = {"Symbol": 1.0, "DocSection": 0.9, "Rule": 0.85, "Lesson": 1.05, "Commit": 0.55}
@@ -119,7 +151,7 @@ def node_type(labels: list[str]) -> str:
 
 
 def provenance_tag(n: dict[str, Any]) -> str:
-    return f"ref: {n['id']}"
+    return f"ref: {short_ref(n['id'])}"
 
 
 def render(n: dict[str, Any], mode: str) -> tuple[str, str, str]:
@@ -161,8 +193,14 @@ class Retriever:
     embedder: Embedder
 
     # ---------------------------------------------------------------- search
-    def hybrid_search(self, query: str, k: int = 20, labels: list[str] | None = None) -> list[tuple[str, float, dict[str, float]]]:
-        vec = self.embedder.embed_query(query)
+    def hybrid_search(
+        self,
+        query: str,
+        k: int = 20,
+        labels: list[str] | None = None,
+        query_vec: list[float] | None = None,
+    ) -> list[tuple[str, float, dict[str, float]]]:
+        vec = query_vec if query_vec is not None else self.embedder.embed_query(query)
         channels: dict[str, list[dict[str, Any]]] = {
             "vector": self.store.vector_search(vec, k=k * 2, labels=labels),
             "bm25": self.store.fulltext_search(query, k=k * 2, labels=labels),
@@ -220,7 +258,8 @@ class Retriever:
     def build_context(self, task: str, token_budget: int | None = None, focus_paths: list[str] | None = None,
                       k: int = 24, hops: int = 2) -> ContextPack:
         budget = int(token_budget or self.cfg.default_token_budget)
-        hits = self.hybrid_search(task, k=k)
+        query_vec = self.embedder.embed_query(task)
+        hits = self.hybrid_search(task, k=k, query_vec=query_vec)
         seed_scores = {nid: s for nid, s, _ in hits}
 
         # Focus paths: boost symbols/sections living in those files
@@ -257,12 +296,12 @@ class Retriever:
 
         # Rule activation: relevance-ranked (task-specific rule search) + always-on + governing + lessons
         touched_files = sorted({n.get("source_path") for nid, n in nodes.items() if nid in seed_scores and n.get("source_path")})
-        rule_rel: dict[str, float] = {nid: s for nid, s, _ in self.hybrid_search(task, k=12, labels=["Rule"])}
+        rule_rel: dict[str, float] = {nid: s for nid, s, _ in self.hybrid_search(task, k=12, labels=["Rule"], query_vec=query_vec)}
         for nid in self.store.rules_governing(touched_files):
             rule_rel[nid] = max(rule_rel.get(nid, 0.0), 0.6)
         for nid in self.store.priority_rules(8):
             rule_rel.setdefault(nid, 0.05)
-        for nid, s, _ in self.hybrid_search(task, k=6, labels=["Lesson"]):
+        for nid, s, _ in self.hybrid_search(task, k=6, labels=["Lesson"], query_vec=query_vec):
             if s > 0.3:
                 rule_rel[nid] = s + 0.5  # verified lessons outrank generic rules
         for nid in list(seed_scores):
@@ -364,6 +403,12 @@ class Retriever:
             used += 14
 
         packed_ids = [i.node_id for i in pack.primary_context] + [i.node_id for i in pack.dependency_skeletons]
+        all_emitted_ids = (
+            [i.node_id for i in pack.active_rules]
+            + packed_ids
+            + [b.symbol_id for b in pack.blast_radius]
+        )
+        save_ref_map(self.cfg, all_emitted_ids)
         pack.stale_nodes = self._detect_stale(nodes, packed_ids)
         pack.tokens_used = used
         pack.compression_ratio = round(raw_equiv / max(used, 1), 2)

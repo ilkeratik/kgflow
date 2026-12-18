@@ -117,11 +117,16 @@ class Verifier:
         pid = self.cfg.project_id
         creating = bool(CREATE_HINT.search(text))
 
-        # 1+2) Citations and staleness
-        cites = sorted(set(CITE_RE.findall(text)))
-        nodes = self.store.nodes_by_ids(cites)
-        for cid in cites:
-            n = nodes.get(cid)
+        # 1+2) Citations and staleness (supports both compact short refs and full node ids)
+        from kgflow.retriever import load_ref_map
+
+        ref_map = load_ref_map(self.cfg)
+        raw_cites = sorted(set(CITE_RE.findall(text)))
+        cite_map = {cid: ref_map.get(cid, cid) for cid in raw_cites}
+        nodes = self.store.nodes_by_ids(sorted(set(cite_map.values())))
+        for cid in raw_cites:
+            resolved_id = cite_map[cid]
+            n = nodes.get(resolved_id)
             if not n:
                 issues.append(VerificationIssue(severity="error", category="invalid_citation", subject=cid,
                                                 detail="Cited node does not exist in the knowledge graph.",
@@ -289,8 +294,8 @@ class Verifier:
 
         errors = sum(1 for i in issues if i.severity == "error")
         warnings = len(issues) - errors
-        checked = max(1, len(cites) + len(check_names) + len(set(PATH_RE.findall(text))))
-        risk = min(1.0, (errors * 1.0 + warnings * 0.35) / checked + (0.15 if not cites and checked > 2 else 0.0))
+        checked = max(1, len(raw_cites) + len(check_names) + len(set(PATH_RE.findall(text))))
+        risk = min(1.0, (errors * 1.0 + warnings * 0.35) / checked + (0.15 if not raw_cites and checked > 2 else 0.0))
         hints = list(dict.fromkeys(i.repair_hint for i in issues))[:10]
         return VerificationVerdict(
             passed=errors == 0 and risk < 0.35, hallucination_risk=round(risk, 3),

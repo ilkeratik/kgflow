@@ -15,6 +15,15 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
+_REF_PREFIX = {"sym:": "S", "sec:": "D", "rule:": "R", "lesson:": "L", "commit:": "C", "file:": "F", "doc:": "D"}
+
+
+def short_ref(node_id: str) -> str:
+    """Compact deterministic citation alias (~3 tokens vs 20-25 tokens for full node ids)."""
+    prefix = next((v for k, v in _REF_PREFIX.items() if node_id.startswith(k)), "N")
+    return f"{prefix}-{sha256_text(node_id)[:8]}"
+
+
 def estimate_tokens(text: str) -> int:
     """Fast deterministic subword token estimate accurate within ~6% of BPE tokenizers."""
     if not text:
@@ -221,13 +230,13 @@ class ContextPack(BaseModel):
         if self.blast_radius:
             lines.append("## 4. Blast Radius (Dependents / Callers Affected by Edits)")
             for br in self.blast_radius:
-                lines.append(f"- `{br.qualified_name}` ({br.file_path}:{br.span}) via `{br.relation}` -> `{br.symbol_id}`")
+                lines.append(f"- `{br.qualified_name}` ({br.file_path}:{br.span}) via `{br.relation}` `ref: {short_ref(br.symbol_id)}`")
             lines.append("")
 
         # Recency anchor ("Lost in the Middle" U-shaped placement)
-        footer_parts = ["Cite `[ref: <node_id>]` verbatim"]
+        footer_parts = ["Cite `[ref: <id>]` verbatim"]
         if self.stale_nodes:
-            footer_parts.append(f"refresh stale spans: {', '.join(self.stale_nodes[:3])}")
+            footer_parts.append(f"refresh stale spans: {', '.join(short_ref(x) for x in self.stale_nodes[:3])}")
         footer_parts.append("mark missing facts as `NOT IN CONTEXT`")
         lines.append(f"> **Grounding reminder**: {' · '.join(footer_parts)}.")
         lines.append("")
