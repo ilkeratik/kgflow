@@ -56,14 +56,14 @@ Embeddings run locally with FastEmbed (`BAAI/bge-small-en-v1.5`, ONNX, CPU). You
 endpoint (`KGFLOW_EMBEDDING_BACKEND=openai`), or use `hash` for fully air-gapped runs. See `.env.example`.
 
 ### Antigravity Plugin (`agy` & App)
-`kgflow` ships as a native **Antigravity v1 plugin** (`plugin.json`, `mcp_config.json`, `skills/kgflow-grounded-loop/`, `rules/AGENTS.md`):
+`kgflow` ships as a native **Antigravity v1 plugin** (`plugin.json`, `mcp_config.json`, `skills/kgflow-grounded-loop/`, `rules/AGENTS.md`).
+Its `mcp_config.json` auto-fetches and runs `kgflow-mcp` via **`uvx`** (only requires `uv` installed and Neo4j running):
 
 ```bash
-# Install the CLI + MCP binary (so `kgflow-mcp` is on PATH) and start Neo4j
-uv tool install git+https://github.com/ilkeratik/kgflow.git
+# Start local Neo4j 5 (one-time)
 docker compose up -d
 
-# Install as an Antigravity plugin (CLI) — or in Antigravity App: Customizations -> Plugins -> + Install from URL
+# Install both native Antigravity plugins directly from GitHub
 agy plugin install https://github.com/ilkeratik/kgflow
 agy plugin install https://github.com/ilkeratik/agent-harness-kit   # recommended companion harness plugin
 ```

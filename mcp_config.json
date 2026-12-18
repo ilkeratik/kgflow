@@ -1,8 +1,12 @@
 {
   "mcpServers": {
     "kgflow": {
-      "command": "kgflow-mcp",
-      "args": []
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ilkeratik/kgflow.git",
+        "kgflow-mcp"
+      ]
     }
   }
 }
