@@ -39,8 +39,14 @@ def engine() -> Engine:
     return _engine
 
 
+MAX_MCP_CHARS = int(os.environ.get("KGFLOW_MAX_MCP_CHARS", "16000"))
+
+
 def _j(obj: Any) -> str:
-    return json.dumps(obj, indent=1, default=str)
+    raw = json.dumps(obj, indent=1, default=str)
+    if len(raw) <= MAX_MCP_CHARS:
+        return raw
+    return raw[:MAX_MCP_CHARS] + f"\n... [TRUNCATED by kgflow observation-cap: {len(raw)} chars > {MAX_MCP_CHARS}. Narrow query or pass lower k.]"
 
 
 @mcp.tool()

@@ -175,17 +175,25 @@ class ContextPack(BaseModel):
     tokens_used: int
     raw_equivalent_tokens: int
     compression_ratio: float
+    retrieval_algo: str = "rrf+ppr"
+    stale_nodes: list[str] = Field(default_factory=list)
     active_rules: list[PackedItem] = Field(default_factory=list)
     primary_context: list[PackedItem] = Field(default_factory=list)
     dependency_skeletons: list[PackedItem] = Field(default_factory=list)
     blast_radius: list[BlastRadiusItem] = Field(default_factory=list)
 
     def to_prompt_markdown(self) -> str:
+        freshness = (
+            f"FRESH (0 stale spans)"
+            if not self.stale_nodes
+            else f"STALE ({len(self.stale_nodes)} modified since ingest — run `kg_ingest`)"
+        )
         lines: list[str] = [
             f"# Grounded Knowledge Graph Context Pack",
             f"- **Task**: {self.task}",
             f"- **Token Efficiency**: {self.tokens_used}/{self.token_budget} tokens "
-            f"(compressed {self.compression_ratio:.1f}x from {self.raw_equivalent_tokens} raw file tokens)",
+            f"(compressed {self.compression_ratio:.1f}x from {self.raw_equivalent_tokens} raw file tokens | {self.retrieval_algo})",
+            f"- **Freshness**: {freshness}",
             f"- **Citation Rule**: Cite `[ref: <node_id>]` for every architectural claim, symbol contract, or rule you rely on.",
             "",
         ]
@@ -205,7 +213,7 @@ class ContextPack(BaseModel):
                 lines.append("")
 
         if self.dependency_skeletons:
-            lines.append("## 3. Connected Graph Neighbors (1-2 Hop Signatures & Contracts)")
+            lines.append("## 3. Connected Graph Neighbors (PPR-Ranked Signatures & Contracts)")
             for skel in self.dependency_skeletons:
                 lines.append(f"- `{skel.provenance_tag}` {skel.content.strip()}")
             lines.append("")
@@ -215,6 +223,14 @@ class ContextPack(BaseModel):
             for br in self.blast_radius:
                 lines.append(f"- `{br.qualified_name}` ({br.file_path}:{br.span}) via `{br.relation}` -> `{br.symbol_id}`")
             lines.append("")
+
+        # Recency anchor ("Lost in the Middle" U-shaped placement)
+        footer_parts = ["Cite `[ref: <node_id>]` verbatim"]
+        if self.stale_nodes:
+            footer_parts.append(f"refresh stale spans: {', '.join(self.stale_nodes[:3])}")
+        footer_parts.append("mark missing facts as `NOT IN CONTEXT`")
+        lines.append(f"> **Grounding reminder**: {' · '.join(footer_parts)}.")
+        lines.append("")
 
         return "\n".join(lines).strip() + "\n"
 

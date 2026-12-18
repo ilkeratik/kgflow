@@ -100,3 +100,39 @@ def test_governance_files_and_epistemic_patterns(tmp_path: Path):
     assert OBSERVED_RE.findall("[OBSERVED src/auth/token.ts:84] expiresAt") == [("src/auth/token.ts", "84")]
     assert EPISTEMIC_EXEMPT_RE.search("[UNKNOWN — searched src/billing/**] retry clock")
 
+
+def test_personalized_pagerank_and_freshness_pack():
+    from kgflow.models import ContextPack
+    from kgflow.retriever import personalized_pagerank
+
+    # Seed A calls direct target B (CALLS) and inherits from C (INHERITS); B calls leaf D.
+    # Also attach a noisy hub H connected to unrelated leaves to verify degree normalization.
+    edges = [
+        {"src": "A", "dst": "B", "rel": "CALLS"},
+        {"src": "A", "dst": "C", "rel": "INHERITS"},
+        {"src": "B", "dst": "D", "rel": "CALLS"},
+        {"src": "A", "dst": "H", "rel": "MENTIONS"},
+    ] + [{"src": "H", "dst": f"noise_{i}", "rel": "MENTIONS"} for i in range(10)]
+
+    scores, rels = personalized_pagerank({"A": 1.0}, edges, alpha=0.35, iterations=15)
+    # Seeds are excluded from neighbor expansion; 1-hop INHERITS/CALLS outrank noisy hub leaf
+    assert "A" not in scores
+    assert scores["C"] > scores["noise_0"]
+    assert scores["B"] > scores["D"] > 0
+    assert "INHERITS" in rels["C"] and "CALLS" in rels["B"]
+
+    pack = ContextPack(
+        task="refactor pricing",
+        project_id="p",
+        token_budget=1000,
+        tokens_used=200,
+        raw_equivalent_tokens=1000,
+        compression_ratio=5.0,
+        stale_nodes=["sym:p:src/a.py::foo"],
+    )
+    md = pack.to_prompt_markdown()
+    assert "rrf+ppr" in md
+    assert "STALE (1 modified since ingest" in md
+    assert "Grounding reminder" in md
+
+

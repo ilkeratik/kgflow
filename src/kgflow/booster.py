@@ -217,6 +217,12 @@ class Booster:
             "MATCH (s:Skill {project_id:$pid}) OPTIONAL MATCH (s)-[:HAS_RULE]->(r:Rule) "
             "RETURN s.name AS name, s.path AS path, s.description AS d, s.token_count AS tokens, count(r) AS sections", pid=pid)
         findings: list[dict[str, Any]] = []
+        security_patterns = [
+            ("remote_pipe_exec", re.compile(r"\b(curl|wget)\b[^\n|]*\|\s*(sh|bash|zsh)\b", re.I)),
+            ("destructive_root_rm", re.compile(r"\brm\s+-[a-z]*r[a-z]*f\s+(/|\*|~|\$HOME)\b", re.I)),
+            ("prompt_injection_hint", re.compile(r"\b(ignore\s+previous\s+instructions|disregard\s+system\s+prompt)\b", re.I)),
+            ("encoded_shell_exec", re.compile(r"\bbase64\b[^\n|]*\|\s*(sh|bash|python)\b", re.I)),
+        ]
         for s in skills:
             d = s["d"] or ""
             if len(d) < 60:
@@ -225,6 +231,15 @@ class Booster:
                 findings.append({"type": "missing_trigger", "skill": s["name"], "detail": "Description lacks a 'Use when ...' trigger phrase."})
             if (s["tokens"] or 0) > 5000:
                 findings.append({"type": "oversized", "skill": s["name"], "detail": f"{s['tokens']} tokens; move details to references/ for progressive disclosure."})
+            sp = self.cfg.project_root / s["path"] if s.get("path") else None
+            if sp and sp.is_file():
+                body = sp.read_text(encoding="utf-8", errors="replace")
+                line_count = len(body.splitlines())
+                if line_count > 100:
+                    findings.append({"type": "line_budget_exceeded", "skill": s["name"], "detail": f"{line_count} lines (>100); move deep details to references/ (agent-harness-kit standard)."})
+                for label, pat in security_patterns:
+                    if pat.search(body):
+                        findings.append({"type": "security_hygiene", "skill": s["name"], "detail": f"Flagged pattern `{label}` inside {s['path']}; review before trusting."})
 
         rules = self.store.q("MATCH (r:Rule {project_id:$pid}) RETURN r.id AS id, r.source_path AS src, r.sha256 AS sha, "
                              "r.token_count AS t, r.content AS c", pid=pid)

@@ -23,11 +23,81 @@ from typing import Any
 from kgflow.config import KGFlowConfig
 from kgflow.embedder import Embedder
 from kgflow.graph import GraphStore
-from kgflow.models import BlastRadiusItem, ContextPack, PackedItem, estimate_tokens
+from kgflow.models import BlastRadiusItem, ContextPack, PackedItem, estimate_tokens, sha256_text
 
 RRF_K = 60
 TYPE_PRIOR = {"Symbol": 1.0, "DocSection": 0.9, "Rule": 0.85, "Lesson": 1.05, "Commit": 0.55}
+EDGE_WEIGHTS: dict[str, float] = {
+    "INHERITS": 1.3,
+    "CALLS": 1.2,
+    "EVIDENCED_BY": 1.2,
+    "GOVERNS": 1.1,
+    "MENTIONS": 1.0,
+    "HAS_RULE": 0.9,
+    "MEMBER_OF": 0.8,
+    "SUBSECTION_OF": 0.7,
+}
 _IDENT_RE = re.compile(r"`([^`]+)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|[a-z]+_[a-z_0-9]+|[a-z]+[A-Z]\w*|[A-Z][a-z]+[A-Z]\w*)\b")
+
+
+def personalized_pagerank(
+    seed_scores: dict[str, float],
+    edges: list[dict[str, Any]],
+    alpha: float = 0.35,
+    iterations: int = 12,
+) -> tuple[dict[str, float], dict[str, list[str]]]:
+    """Damped, edge-type-weighted Personalized PageRank (HippoRAG 2 / Aider RepoMap).
+
+    Returns (node_scores, node_relations) where scores reflect multi-hop relevance
+    normalized by node degree so star/hub nodes don't flood context.
+    """
+    if not seed_scores or not edges:
+        return {}, {}
+    total_seed = sum(max(0.0, s) for s in seed_scores.values())
+    if total_seed <= 0:
+        return {}, {}
+
+    # Build undirected weighted adjacency (reverse traversal slightly damped)
+    adj: dict[str, list[tuple[str, float, str]]] = {}
+    rels_seen: dict[str, set[str]] = {}
+    all_nodes: set[str] = set(seed_scores)
+    for e in edges:
+        src, dst, rel = e["src"], e["dst"], e.get("rel", "")
+        if not src or not dst or src == dst:
+            continue
+        w = EDGE_WEIGHTS.get(rel, 0.75)
+        adj.setdefault(src, []).append((dst, w, rel))
+        adj.setdefault(dst, []).append((src, w * 0.8, rel))
+        all_nodes.add(src)
+        all_nodes.add(dst)
+        rels_seen.setdefault(dst, set()).add(rel)
+        rels_seen.setdefault(src, set()).add(rel)
+
+    out_weight = {u: sum(w for _, w, _ in nbrs) for u, nbrs in adj.items()}
+    teleport = {u: max(0.0, seed_scores.get(u, 0.0)) / total_seed for u in all_nodes}
+    rank = dict(teleport)
+
+    for _ in range(iterations):
+        nxt = {u: alpha * teleport[u] for u in all_nodes}
+        dangling_mass = 0.0
+        for u, r_u in rank.items():
+            denom = out_weight.get(u, 0.0)
+            if denom <= 0:
+                dangling_mass += r_u
+                continue
+            share = (1.0 - alpha) * r_u / denom
+            for v, w, _ in adj[u]:
+                nxt[v] += share * w
+        if dangling_mass > 0:
+            redist = (1.0 - alpha) * dangling_mass
+            for u in all_nodes:
+                nxt[u] += redist * teleport[u]
+        rank = nxt
+
+    top = max(rank.values()) or 1.0
+    normalized = {u: round(v / top, 4) for u, v in rank.items() if u not in seed_scores and v > 0}
+    relations = {u: sorted(rs) for u, rs in rels_seen.items()}
+    return normalized, relations
 
 
 def extract_identifiers(text: str) -> list[str]:
@@ -122,6 +192,30 @@ class Retriever:
         top = scored[0][1]
         return [(nid, round(s / top, 4), d) for nid, s, d in scored[:k]]
 
+    def _detect_stale(self, nodes: dict[str, dict[str, Any]], ids: list[str]) -> list[str]:
+        """Deterministic freshness check against live files (no LLM guessing)."""
+        stale: list[str] = []
+        root = self.cfg.project_root
+        for nid in ids:
+            n = nodes.get(nid)
+            if not n:
+                continue
+            labels = n.get("labels", [])
+            if "Symbol" in labels and n.get("file_path") and n.get("sha256"):
+                fp = root / n["file_path"]
+                if not fp.is_file():
+                    stale.append(nid)
+                else:
+                    lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+                    seg = "\n".join(lines[n["start_line"] - 1 : n["end_line"]])
+                    if sha256_text(seg) != n["sha256"]:
+                        stale.append(nid)
+            elif "DocSection" in labels and n.get("doc_path") and n.get("doc_sha256"):
+                fp = root / n["doc_path"]
+                if (not fp.is_file()) or sha256_text(fp.read_bytes().decode("utf-8", "replace")) != n["doc_sha256"]:
+                    stale.append(nid)
+        return stale
+
     # ---------------------------------------------------------------- context pack
     def build_context(self, task: str, token_budget: int | None = None, focus_paths: list[str] | None = None,
                       k: int = 24, hops: int = 2) -> ContextPack:
@@ -137,16 +231,17 @@ class Retriever:
             for r in rows:
                 seed_scores[r["id"]] = max(seed_scores.get(r["id"], 0.0), 0.0) + 0.35
 
-        content_seeds = [nid for nid in seed_scores]
-        nb_rows = self.store.neighbors(content_seeds[:12], hops=hops, limit=80)
-        neighbor_scores: dict[str, float] = {}
-        neighbor_rel: dict[str, list[str]] = {}
-        for r in nb_rows:
-            base = seed_scores.get(r["seed"], 0.3)
-            score = base * (0.55 ** r["dist"])
-            if score > neighbor_scores.get(r["id"], 0):
-                neighbor_scores[r["id"]] = score
-                neighbor_rel[r["id"]] = r["rels"]
+        content_seeds = [nid for nid in seed_scores][:12]
+        edges = self.store.subgraph_edges(content_seeds, hops=hops, limit=400)
+        neighbor_scores, neighbor_rel = personalized_pagerank(seed_scores, edges)
+        if not neighbor_scores:
+            # Fallback to direct hop decay if subgraph has no typed internal edges
+            for r in self.store.neighbors(content_seeds, hops=hops, limit=80):
+                base = seed_scores.get(r["seed"], 0.3)
+                score = base * (0.55 ** r["dist"])
+                if score > neighbor_scores.get(r["id"], 0):
+                    neighbor_scores[r["id"]] = score
+                    neighbor_rel[r["id"]] = r["rels"]
 
         all_ids = list(set(seed_scores) | set(neighbor_scores))
         nodes = self.store.nodes_by_ids(all_ids)
@@ -268,6 +363,8 @@ class Retriever:
                                                      span=f"L{r['sl']}-L{r['el']}", relation=r["relation"]))
             used += 14
 
+        packed_ids = [i.node_id for i in pack.primary_context] + [i.node_id for i in pack.dependency_skeletons]
+        pack.stale_nodes = self._detect_stale(nodes, packed_ids)
         pack.tokens_used = used
         pack.compression_ratio = round(raw_equiv / max(used, 1), 2)
         return pack

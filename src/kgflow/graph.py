@@ -321,7 +321,7 @@ class GraphStore:
         return {r["id"]: {"labels": r["labels"], **r["props"]} for r in rows}
 
     def neighbors(self, ids: list[str], hops: int = 2, limit: int = 60) -> list[dict[str, Any]]:
-        """Weighted graph expansion (personalised-PageRank-lite) over semantic code/doc edges."""
+        """Weighted graph expansion over semantic code/doc edges."""
         if not ids:
             return []
         return self.q(
@@ -333,6 +333,25 @@ class GraphStore:
                  [r IN relationships(head(collect(path))) | type(r)] AS rels
             RETURN nb.id AS id, seed.id AS seed, dist, rels
             ORDER BY dist ASC LIMIT $limit
+            """,
+            ids=ids, pid=self.pid, limit=limit,
+        )
+
+    def subgraph_edges(self, ids: list[str], hops: int = 2, limit: int = 400) -> list[dict[str, Any]]:
+        """Return typed edges in the local neighborhood around seed nodes for Personalized PageRank."""
+        if not ids:
+            return []
+        return self.q(
+            f"""
+            MATCH (seed:Knowledge) WHERE seed.id IN $ids
+            MATCH (seed)-[:CALLS|INHERITS|MEMBER_OF|MENTIONS|HAS_RULE|SUBSECTION_OF|EVIDENCED_BY*1..{int(hops)}]-(nb:Knowledge)
+            WHERE nb.project_id = $pid
+            WITH collect(DISTINCT seed) + collect(DISTINCT nb) AS nodes
+            UNWIND nodes AS a
+            MATCH (a)-[r:CALLS|INHERITS|MEMBER_OF|MENTIONS|HAS_RULE|SUBSECTION_OF|EVIDENCED_BY]->(b)
+            WHERE b IN nodes AND a <> b
+            RETURN DISTINCT a.id AS src, b.id AS dst, type(r) AS rel
+            LIMIT $limit
             """,
             ids=ids, pid=self.pid, limit=limit,
         )
