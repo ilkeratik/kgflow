@@ -34,7 +34,10 @@ CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)*)\(([^()]*)\)
 BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 DEF_RE = re.compile(r"\b(?:def|class|function|func|fn|interface|type|struct|enum|const|let|var)\s+([A-Za-z_]\w*)")
 CREATE_HINT = re.compile(r"\b(create|new file|add(?:ing)? (?:a )?(?:new )?file|scaffold|generate|introduce)\b", re.I)
-FORBID_RE = re.compile(r"\b(?:NEVER|DO NOT|DON'T|MUST NOT|AVOID|FORBIDDEN)\b[^.\n]*?`([^`]{2,60})`", re.I)
+FORBID_RE = re.compile(
+    r"\b(?:NEVER|DO NOT|DON'T|MUST NOT|AVOID|FORBIDDEN)(?:\s+(?:use|call|import|run|add|leave|write|emit|return|commit))?\s+`([^`]{2,60})`",
+    re.I,
+)
 DEBUG_TAG_RE = re.compile(r"\[DEBUG-[A-Za-z0-9_-]+\]")
 OBSERVED_RE = re.compile(r"\[OBSERVED\s+([\w./-]+\.[A-Za-z0-9]+):(\d+)\]")
 EPISTEMIC_EXEMPT_RE = re.compile(r"\[(UNKNOWN\b|INFERRED\b|DERIVED\b)")

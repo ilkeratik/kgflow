@@ -160,4 +160,14 @@ def test_short_ref_and_map_roundtrip(tmp_path: Path):
         assert loaded[r] == full
 
 
+def test_forbid_re_no_false_positives():
+    from kgflow.verifier import FORBID_RE
+
+    assert FORBID_RE.findall("DO NOT return `null` from `parse_config`.") == ["null"]
+    assert FORBID_RE.findall("NEVER use `float` for money; use `Decimal`.") == ["float"]
+    assert FORBID_RE.findall("AVOID `eval` in user input handlers.") == ["eval"]
+    assert FORBID_RE.findall("DO NOT call `os.system` inside `worker`.") == ["os.system"]
+
+
+
 
