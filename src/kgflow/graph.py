@@ -337,24 +337,36 @@ class GraphStore:
             ids=ids, pid=self.pid, limit=limit,
         )
 
-    def subgraph_edges(self, ids: list[str], hops: int = 2, limit: int = 400) -> list[dict[str, Any]]:
-        """Return typed edges in the local neighborhood around seed nodes for Personalized PageRank."""
+    def subgraph_edges(self, ids: list[str], hops: int = 2, limit: int = 400, frontier_cap: int = 40) -> list[dict[str, Any]]:
+        """Return typed edges around seed nodes via bounded iterative BFS (avoids quadratic Neo4j *1..2 expansion)."""
         if not ids:
             return []
-        return self.q(
-            f"""
-            MATCH (seed:Knowledge) WHERE seed.id IN $ids
-            MATCH (seed)-[:CALLS|INHERITS|MEMBER_OF|MENTIONS|HAS_RULE|SUBSECTION_OF|EVIDENCED_BY*1..{int(hops)}]-(nb:Knowledge)
-            WHERE nb.project_id = $pid
-            WITH collect(DISTINCT seed) + collect(DISTINCT nb) AS nodes
-            UNWIND nodes AS a
-            MATCH (a)-[r:CALLS|INHERITS|MEMBER_OF|MENTIONS|HAS_RULE|SUBSECTION_OF|EVIDENCED_BY]->(b)
-            WHERE b IN nodes AND a <> b
-            RETURN DISTINCT a.id AS src, b.id AS dst, type(r) AS rel
+        cypher = """
+            MATCH (a:Knowledge) WHERE a.id IN $ids
+            MATCH (a)-[r:CALLS|INHERITS|MEMBER_OF|MENTIONS|HAS_RULE|SUBSECTION_OF|EVIDENCED_BY]-(b:Knowledge)
+            WHERE b.project_id = $pid AND a <> b
+            RETURN DISTINCT startNode(r).id AS src, endNode(r).id AS dst, type(r) AS rel
             LIMIT $limit
-            """,
-            ids=ids, pid=self.pid, limit=limit,
-        )
+        """
+        seen: dict[tuple[str, str, str], dict[str, Any]] = {}
+        visited: set[str] = set(ids)
+        frontier: list[str] = list(ids)
+        for _ in range(max(1, int(hops))):
+            if not frontier or len(seen) >= limit:
+                break
+            remaining = limit - len(seen)
+            rows = self.q(cypher, ids=frontier[:frontier_cap], pid=self.pid, limit=remaining)
+            next_frontier: list[str] = []
+            for row in rows:
+                key = (row["src"], row["dst"], row["rel"])
+                if key not in seen:
+                    seen[key] = row
+                for nid in (row["src"], row["dst"]):
+                    if nid not in visited:
+                        visited.add(nid)
+                        next_frontier.append(nid)
+            frontier = next_frontier
+        return list(seen.values())
 
     def blast_radius(self, symbol_ids: list[str], limit: int = 20) -> list[dict[str, Any]]:
         if not symbol_ids:
