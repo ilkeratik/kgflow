@@ -185,11 +185,17 @@ class ContextPack(BaseModel):
     raw_equivalent_tokens: int
     compression_ratio: float
     retrieval_algo: str = "rrf+ppr"
+    watermark_sha: str = ""
+    degraded_sources: list[str] = Field(default_factory=list)
     stale_nodes: list[str] = Field(default_factory=list)
     active_rules: list[PackedItem] = Field(default_factory=list)
     primary_context: list[PackedItem] = Field(default_factory=list)
     dependency_skeletons: list[PackedItem] = Field(default_factory=list)
     blast_radius: list[BlastRadiusItem] = Field(default_factory=list)
+
+    @property
+    def budget_utilization_pct(self) -> float:
+        return round(100.0 * self.tokens_used / max(1, self.token_budget), 1)
 
     def to_prompt_markdown(self) -> str:
         freshness = (
@@ -197,13 +203,11 @@ class ContextPack(BaseModel):
             if not self.stale_nodes
             else f"STALE ({len(self.stale_nodes)} modified since ingest — run `kg_ingest`)"
         )
+        wm = f" | watermark `{self.watermark_sha}`" if self.watermark_sha else ""
+        # Static-first ordering so shared project rules remain in the KV-cacheable prompt prefix across runs
         lines: list[str] = [
-            f"# Grounded Knowledge Graph Context Pack",
-            f"- **Task**: {self.task}",
-            f"- **Token Efficiency**: {self.tokens_used}/{self.token_budget} tokens "
-            f"(compressed {self.compression_ratio:.1f}x from {self.raw_equivalent_tokens} raw file tokens | {self.retrieval_algo})",
-            f"- **Freshness**: {freshness}",
-            f"- **Citation Rule**: Cite `[ref: <node_id>]` for every architectural claim, symbol contract, or rule you rely on.",
+            "# Grounded Knowledge Graph Context Pack",
+            "- **Citation Rule**: Cite `[ref: <node_id>]` for every architectural claim, symbol contract, or rule you rely on.",
             "",
         ]
         if self.active_rules:
@@ -212,6 +216,25 @@ class ContextPack(BaseModel):
                 lines.append(f"### {item.title} `{item.provenance_tag}`")
                 lines.append(item.content.strip())
                 lines.append("")
+
+        if self.degraded_sources:
+            lines.append("## 0. FAIL-LOUD SOURCE HEALTH ALERT (DEGRADED)")
+            lines.append(
+                "One or more knowledge/context sources are degraded or unreachable. "
+                "Do NOT silently omit missing coverage or present partial results as complete:"
+            )
+            for src in self.degraded_sources:
+                lines.append(f"- `[SOURCE_DEGRADED]` `{src}`")
+            lines.append("")
+
+        lines.extend([
+            "## Pack Telemetry & Task Scope",
+            f"- **Task**: {self.task}",
+            f"- **Token Efficiency**: {self.tokens_used}/{self.token_budget} tokens "
+            f"({self.budget_utilization_pct:.1f}% budget · compressed {self.compression_ratio:.1f}x from {self.raw_equivalent_tokens} raw file tokens | {self.retrieval_algo}{wm})",
+            f"- **Freshness**: {freshness}",
+            "",
+        ])
 
         if self.primary_context:
             lines.append("## 2. Grounded Code Symbols, Pandoc Doc Sections & Commit Rationale")
@@ -254,6 +277,8 @@ class VerificationIssue(BaseModel):
         "weak_grounding",
         "signature_mismatch",
         "rule_violation",
+        "prompt_injection_risk",
+        "verifier_weakening",
     ]
     subject: str
     detail: str

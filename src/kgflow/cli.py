@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import typer
 from rich.console import Console
@@ -142,16 +142,39 @@ def verify(file: Optional[Path] = typer.Argument(None, help="File with agent out
 
 
 @app.command()
-def run(task: str, project: Optional[Path] = ProjectOpt, budget: int = 3200, repairs: int = 2) -> None:
-    """Standalone grounded agent loop using the configured OpenAI-compatible LLM."""
+def run(
+    task: str,
+    project: Optional[Path] = ProjectOpt,
+    budget: int = 3200,
+    repairs: int = 2,
+    bookmark: Optional[str] = typer.Option(None, "--bookmark", help="Automation bookmark key (commits cursor only after verification passes)"),
+    effort: Optional[Literal["low", "medium", "high", "max"]] = typer.Option(None, "--effort", help="Reasoning effort level: low|medium|high|max"),
+    max_cost_tokens: Optional[int] = typer.Option(None, "--max-cost-tokens", help="Hard cumulative token budget cap for this run"),
+    fail_loud: Optional[bool] = typer.Option(None, "--fail-loud/--allow-degraded", help="Abort loudly when graph/context sources are degraded (defaults to preferences.json or True)"),
+) -> None:
+    """Standalone & scheduled grounded agent loop using the configured OpenAI-compatible LLM."""
     from kgflow.agent_loop import run_task
 
-    e = _engine(project)
-    res = run_task(e, task, token_budget=budget, max_repairs=repairs)
+    e = Engine(project, log=lambda m: console.print(f"[dim]{m}[/dim]"))
+    res = run_task(
+        e,
+        task,
+        token_budget=budget,
+        max_repairs=repairs,
+        bookmark_key=bookmark,
+        fail_on_degraded=fail_loud,
+        effort=effort,
+        max_cost_tokens=max_cost_tokens,
+    )
     out.print(Markdown(res.answer))
-    console.print(f"passed={res.passed} risk={res.hallucination_risk} repairs={res.rounds} "
-                  f"context={res.context_tokens} tok ({res.compression_ratio}x)")
+    console.print(
+        f"status={res.status} passed={res.passed} risk={res.hallucination_risk} repairs={res.rounds} "
+        f"spent={res.tokens_spent} tok context={res.context_tokens} tok ({res.compression_ratio}x) "
+        f"bookmark_committed={res.bookmark_committed}"
+    )
     e.close()
+    if not res.passed:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -189,6 +212,32 @@ def stats(project: Optional[Path] = ProjectOpt) -> None:
     e = _engine(project)
     out.print_json(json.dumps(e.store.stats()))
     e.close()
+
+
+@app.command()
+def consolidate(
+    project: Optional[Path] = ProjectOpt,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview stale pruning & merges without mutating Neo4j"),
+) -> None:
+    """Sleep-time memory consolidation ('Dreaming'): prune stale lessons, merge duplicates, and surface Gotchas."""
+    e = _engine(project)
+    rep = e.booster.consolidate_memory(dry_run=dry_run)
+    out.print_json(json.dumps(rep, default=str))
+    e.close()
+
+
+@app.command()
+def state(
+    bookmark: Optional[str] = typer.Option(None, "--bookmark", "-b", help="Inspect specific bookmark and git delta"),
+    project: Optional[Path] = ProjectOpt,
+) -> None:
+    """Inspect isolated automation preferences, committed bookmarks, and recent run receipts."""
+    e = Engine(project)
+    if bookmark:
+        bm = e.state.get_bookmark(bookmark)
+        out.print_json(json.dumps({"bookmark": bm.model_dump() if bm else None, "delta": e.state.git_delta_since(bookmark)}, default=str))
+    else:
+        out.print_json(json.dumps(e.state.snapshot(), default=str))
 
 
 @boost_app.command("list")

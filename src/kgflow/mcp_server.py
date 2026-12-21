@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import uuid
 from typing import Any, Literal
 
 try:
@@ -46,22 +47,39 @@ def _j(obj: Any) -> str:
 
 
 @mcp.tool()
-def kg_context(task: str, token_budget: int = 3200, focus_paths: list[str] | None = None) -> str:
-    """Return a token-budgeted, PPR-ranked context pack with short [ref: <id>] citations, rules, freshness, and blast radius."""
-    return engine().retriever.build_context(task, token_budget=token_budget, focus_paths=focus_paths).to_prompt_markdown()
+def kg_context(
+    task: str,
+    token_budget: int = 3200,
+    focus_paths: list[str] | None = None,
+    bookmark_key: str | None = None,
+    fail_loud: bool = False,
+) -> str:
+    """Return a token-budgeted, PPR-ranked context pack with short [ref: <id>] citations, rules, freshness, fail-loud health, and blast radius."""
+    return engine().retriever.build_context(
+        task,
+        token_budget=token_budget,
+        focus_paths=focus_paths,
+        bookmark_key=bookmark_key,
+        fail_loud=fail_loud,
+    ).to_prompt_markdown()
 
 
 @mcp.tool()
 def kg_query(
     query: str = "",
-    mode: Literal["search", "symbol", "impact", "stats"] = "search",
+    mode: Literal["search", "symbol", "impact", "stats", "state"] = "search",
     k: int = 10,
     types: list[str] | None = None,
 ) -> str:
-    """Query the graph: mode='search' (hybrid RRF), 'symbol' (exact + callers/callees), 'impact' (2-hop dependents), or 'stats'."""
+    """Query the graph: mode='search' (hybrid RRF), 'symbol' (exact + callers/callees), 'impact' (2-hop dependents), 'stats', or 'state' (automation bookmarks & run receipts)."""
     e = engine()
     if mode == "stats":
         return _j(e.store.stats())
+    if mode == "state":
+        if query:
+            bm = e.state.get_bookmark(query)
+            return _j({"bookmark": bm.model_dump() if bm else None, "delta": e.state.git_delta_since(query)})
+        return _j(e.state.snapshot(recent_limit=k))
     if mode == "symbol":
         return _j(e.retriever.symbol_detail(query))
     if mode == "impact":
@@ -82,8 +100,11 @@ def kg_query(
 
 @mcp.tool()
 def kg_verify(text: str, check_grounding: bool = True) -> str:
-    """Verify citations (short/full), span freshness, file/symbol existence, arity, rules, [DEBUG-*] tags, and grounding."""
-    return engine().verifier.verify(text, check_grounding=check_grounding).model_dump_json(indent=1)
+    """Verify citations (short/full), span freshness, file/symbol existence, arity, rules, [DEBUG-*] tags, prompt-injection/verifier-weakening, and grounding."""
+    e = engine()
+    verdict = e.verifier.verify(text, check_grounding=check_grounding)
+    e.state.record_verification(passed=verdict.passed, hallucination_risk=verdict.hallucination_risk)
+    return verdict.model_dump_json(indent=1)
 
 
 @mcp.tool()
@@ -94,7 +115,7 @@ def kg_ingest(paths: list[str] | None = None, full: bool = False) -> str:
 
 @mcp.tool()
 def kg_learn(
-    action: Literal["record", "propose", "audit"] = "record",
+    action: Literal["record", "propose", "audit", "consolidate", "commit_bookmark"] = "record",
     insight: str = "",
     evidence_refs: list[str] | None = None,
     task_summary: str = "",
@@ -102,11 +123,34 @@ def kg_learn(
     lesson_id: str = "",
     skill_name: str | None = None,
     platform: str = "kilocode",
+    bookmark_key: str = "",
+    cursor: str = "",
+    delivered: bool = True,
+    dry_run: bool = False,
 ) -> str:
-    """Gated learning: action='record' (evidence-backed lesson), 'propose' (stage SKILL.md diff), or 'audit' (skill hygiene)."""
-    b = engine().booster
+    """Gated learning & state: 'record' (lesson), 'propose' (SKILL.md diff), 'audit' (unhobbling + security), 'consolidate' (dreaming memory GC), or 'commit_bookmark' (advance watermark after verify+delivery)."""
+    e = engine()
+    b = e.booster
     if action == "audit":
         return _j(b.audit_skills())
+    if action == "consolidate":
+        return _j(b.consolidate_memory(dry_run=dry_run))
+    if action == "commit_bookmark":
+        key = bookmark_key.strip()
+        if not key:
+            raise ValueError("bookmark_key must be non-empty for action='commit_bookmark'.")
+        is_verified = e.state.is_pending_verified(key)
+        entry = e.state.commit_bookmark(key, verified=is_verified, delivered=delivered, cursor=cursor or None)
+        e.state.append_run_receipt({
+            "run_id": f"mcp-{uuid.uuid4().hex[:8]}",
+            "task": task_summary or f"mcp:commit_bookmark:{key}",
+            "bookmark_key": key,
+            "status": "passed",
+            "passed": True,
+            "bookmark_committed": True,
+            "committed_cursor": entry.cursor,
+        })
+        return _j({"committed": True, "bookmark": entry.model_dump()})
     if action == "propose":
         res = b.propose_boost(lesson_id, skill_name, platform)
         if isinstance(res, dict):

@@ -255,18 +255,62 @@ class Retriever:
         return stale
 
     # ---------------------------------------------------------------- context pack
-    def build_context(self, task: str, token_budget: int | None = None, focus_paths: list[str] | None = None,
-                      k: int = 24, hops: int = 2) -> ContextPack:
+    def build_context(
+        self,
+        task: str,
+        token_budget: int | None = None,
+        focus_paths: list[str] | None = None,
+        k: int = 24,
+        hops: int = 2,
+        *,
+        bookmark_key: str | None = None,
+        fail_loud: bool = False,
+    ) -> ContextPack:
+        from kgflow.state import StateLedger
+
         budget = int(token_budget or self.cfg.default_token_budget)
+        ledger = StateLedger(self.cfg)
+        watermark_sha = ledger.current_git_head()
+        merged_focus = list(focus_paths or [])
+        if bookmark_key:
+            delta = ledger.git_delta_since(bookmark_key)
+            if delta.get("head_sha"):
+                watermark_sha = delta["head_sha"]
+            for rel_p in delta.get("changed_files", []):
+                if rel_p not in merged_focus:
+                    merged_focus.append(rel_p)
+
+        if hasattr(self.store, "ping") and not self.store.ping():
+            msg = f"neo4j:unreachable ({self.cfg.neo4j_uri})"
+            if fail_loud:
+                raise RuntimeError(f"FAIL_LOUD: Knowledge graph source is unreachable: {msg}")
+            return ContextPack(
+                task=task,
+                project_id=self.cfg.project_id,
+                token_budget=budget,
+                tokens_used=0,
+                raw_equivalent_tokens=1,
+                compression_ratio=1.0,
+                watermark_sha=watermark_sha,
+                degraded_sources=[msg],
+            )
+
+        if bookmark_key:
+            ledger.stage_bookmark(
+                bookmark_key,
+                cursor=watermark_sha or sha256_text(task)[:12],
+                commit_sha=watermark_sha,
+            )
+
         query_vec = self.embedder.embed_query(task)
         hits = self.hybrid_search(task, k=k, query_vec=query_vec)
         seed_scores = {nid: s for nid, s, _ in hits}
 
         # Focus paths: boost symbols/sections living in those files
-        if focus_paths:
+        if merged_focus:
             rows = self.store.q(
                 "MATCH (n:Knowledge {project_id:$pid}) WHERE n.source_path IN $paths AND (n:Symbol OR n:DocSection) "
-                "RETURN n.id AS id LIMIT 60", pid=self.cfg.project_id, paths=focus_paths)
+                "RETURN n.id AS id LIMIT 60", pid=self.cfg.project_id, paths=merged_focus)
             for r in rows:
                 seed_scores[r["id"]] = max(seed_scores.get(r["id"], 0.0), 0.0) + 0.35
 
@@ -317,7 +361,7 @@ class Retriever:
 
         used = 0
         pack = ContextPack(task=task, project_id=self.cfg.project_id, token_budget=budget, tokens_used=0,
-                           raw_equivalent_tokens=raw_equiv, compression_ratio=1.0)
+                           raw_equivalent_tokens=raw_equiv, compression_ratio=1.0, watermark_sha=watermark_sha)
 
         def make_item(nid: str, mode: str, score: float) -> PackedItem:
             n = nodes[nid]

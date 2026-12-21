@@ -82,16 +82,16 @@ Run `/reload` or start a new session in Kilo.
 `agents` writes `.agents/skills/…` and a section in `AGENTS.md` (Codex, Kilo, and anything that follows the open standard). `claude` writes `.claude/skills` and `.mcp.json`. `cursor` writes `.cursor/rules/*.mdc` and `.cursor/mcp.json`. `vscode` writes `.vscode/mcp.json`.
 Without MCP at all, use the CLI: `kgflow context "task"` to get a pack and `kgflow verify answer.md`.
 
-## The agent loop (what the skill enforces)
+## The 5-tool agent loop (what the skill enforces)
 
 | Step | Tool | Why it's efficient / safe |
 |---|---|---|
-| ORIENT | `kg_context(task, token_budget)` | One call replaces many file reads. Rules come first, then full top symbols/sections, then neighbour *signatures*, then blast radius. Every item carries a `[ref: id]`. |
-| Gaps | `kg_symbol`, `kg_search` | Exact source with callers/callees, or RRF-fused hybrid search |
-| PLAN | `kg_verify(plan)` | Catches invented files/symbols/params and rule violations *before* editing |
-| ACT | `kg_impact(symbol)` → edit → `kg_ingest(paths)` | Dependents are known up front, and the graph stays in sync in well under a second per file |
-| CHECK | `kg_verify(final)` | `passed`, `hallucination_risk`, repair hints, stale-span detection |
-| LEARN | `kg_record_lesson` → `kg_propose_boost` | Evidence-gated, deduplicated, staged diff. A human runs `kgflow boost apply` |
+| ORIENT | `kg_context(task, token_budget, bookmark_key)` | One call replaces many file reads: rules, full top symbols/sections, neighbour *signatures*, blast radius, accurate budget/watermark telemetry, and fail-loud `[SOURCE_DEGRADED]` alerts. |
+| Gaps & State | `kg_query(query, mode="symbol"\|"search"\|"impact"\|"stats"\|"state")` | Exact source with callers/callees, RRF-fused hybrid search, 2-hop blast radius, or isolated automation state bookmarks & git deltas. |
+| PLAN | `kg_verify(plan)` | Catches invented files/symbols/params, rule violations, prompt-injection payloads, and skipped-test verifier weakening *before* editing. |
+| ACT | `kg_query(symbol, mode="impact")` → edit → `kg_ingest(paths)` | Dependents are known up front, and the graph refreshes incrementally in under a second per file. |
+| CHECK & COMMIT | `kg_verify(final)` → `kg_learn(action="commit_bookmark")` | Advances automation state bookmarks *only after* live verification and downstream delivery succeed (append-only receipt in `.kgflow/run_ledger.jsonl`). |
+| LEARN & DREAM | `kg_learn(action="record"\|"propose"\|"consolidate"\|"audit")` | Evidence-gated `## Gotchas` proposals (applied by humans via `kgflow boost apply`), sleep-time memory consolidation ("Dreaming"), and Dec 2026 Unhobbling prompt/skill audits. |
 
 ## CLI
 
@@ -99,7 +99,8 @@ Without MCP at all, use the CLI: `kgflow context "task"` to get a pack and `kgfl
 kgflow init [--platforms kilocode,agents,claude,cursor,vscode] [--sync-skills/--no-sync-skills]
 kgflow sync-skills [--targets ~/.agents/skills,~/.kilo/skills]
 kgflow ingest [--full] [--path P] | context "task" [-b 3200] [--focus path] | search q [--type Symbol]
-kgflow symbol NAME | verify [file|-] | run "task" (standalone LLM loop) | learn "insight" -e <node_id>
+kgflow symbol NAME | verify [file|-] | run "task" [--bookmark KEY] [--effort high] [--max-cost-tokens N]
+kgflow learn "insight" -e <node_id> | consolidate [--dry-run] | state [--bookmark KEY]
 kgflow audit | stats | boost list|show|apply|reject <id>
 ```
 

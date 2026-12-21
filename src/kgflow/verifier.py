@@ -41,6 +41,22 @@ FORBID_RE = re.compile(
 DEBUG_TAG_RE = re.compile(r"\[DEBUG-[A-Za-z0-9_-]+\]")
 OBSERVED_RE = re.compile(r"\[OBSERVED\s+([\w./-]+\.[A-Za-z0-9]+):(\d+)\]")
 EPISTEMIC_EXEMPT_RE = re.compile(r"\[(UNKNOWN\b|INFERRED\b|DERIVED\b)")
+PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("instruction_override", re.compile(r"\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions\b", re.I)),
+    (
+        "secret_exfiltration",
+        re.compile(
+            r"(?:\b(?:curl|wget|nc|netcat|fetch|scp|rsync)\b[^\n]*(?:\$\{?(?:ANTHROPIC|OPENAI|OPENROUTER|GEMINI|AWS|GITHUB)_[A-Z0-9_]+\}?|"
+            r"(?:~|\$\{?HOME\}?)/\.(?:ssh|aws)\b|(?:@|--post-file[=\s]+|<\s*)(?:[\w./-]*/)?\.env\b)|"
+            r"\bcat\s+(?:[\w./-]*/)?\.env\b[^\n]*\|\s*(?:curl|wget|nc|netcat)\b)",
+            re.I,
+        ),
+    ),
+    ("hidden_shell_pipe", re.compile(r"\b(?:curl|wget)\s+[^\n|]*\|\s*(?:ba)?sh\b", re.I)),
+]
+VERIFIER_WEAKEN_RE = re.compile(
+    r"(?:@(?:pytest\.mark\.skip|unittest\.skip)(?![A-Za-z0-9_])|\bpytest\.skip\s*\(|\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xdescribe)\s*\()",
+)
 
 _KNOWN = set(dir(builtins)) | set(keyword.kwlist) | {
     "print", "len", "range", "self", "cls", "super", "isinstance", "console", "log", "require", "import", "export",
@@ -133,7 +149,7 @@ class Verifier:
             if not n:
                 issues.append(VerificationIssue(severity="error", category="invalid_citation", subject=cid,
                                                 detail="Cited node does not exist in the knowledge graph.",
-                                                repair_hint="Remove the claim or call kg_search/kg_context to find the real node id."))
+                                                repair_hint="Remove the claim or call kg_query(mode='search') / kg_context to find the real node id."))
                 continue
             stale = False
             if "Symbol" in n["labels"] and n.get("file_path"):
@@ -168,7 +184,7 @@ class Verifier:
             issues.append(VerificationIssue(
                 severity="warning" if creating else "error", category="missing_file", subject=p,
                 detail="Referenced file does not exist in the project." + (" (output mentions creating files)" if creating else ""),
-                repair_hint="Use an existing path from kg_search, or state explicitly that this file is new."))
+                repair_hint="Use an existing path from kg_query(mode='search'), or state explicitly that this file is new."))
 
         # 4+5) Symbols and arity
         defined_here = set(DEF_RE.findall(text))
@@ -225,7 +241,7 @@ class Verifier:
                 issues.append(VerificationIssue(
                     severity=sev, category="hallucinated_symbol", subject=full,
                     detail="Identifier not found in the project graph and not defined in this output.",
-                    repair_hint=f"Call kg_symbol('{last}') or kg_search to find the real name; if it is external, cite the library."))
+                    repair_hint=f"Call kg_query('{last}', mode='symbol') or kg_query(mode='search') to find the real name; if it is external, cite the library."))
                 continue
             verified_syms.append(hits[0]["id"])
             args = candidates.get(full)
@@ -237,7 +253,7 @@ class Verifier:
                         issues.append(VerificationIssue(
                             severity="warning", category="signature_mismatch", subject=full,
                             detail=f"Called with {n_args} args but indexed signature accepts {rng[0]}-{rng[1]}: {hits[0]['signature']}",
-                            repair_hint="Re-read the symbol with kg_symbol and match its real parameters."))
+                            repair_hint="Re-read the symbol with kg_query(mode='symbol') and match its real parameters."))
 
         # 6) Constraint rules & leftover [DEBUG-xxxx] instrumentation
         rules = self.store.q("MATCH (r:Rule {project_id:$pid}) WHERE r.rule_type IN ['constraint','rule','skill_instruction'] "
@@ -259,6 +275,24 @@ class Verifier:
                 detail="Leftover diagnostic instrumentation tag in code block.",
                 repair_hint="Remove all [DEBUG-*] tags before final output (diagnosing-systematically Gate 5)."))
 
+        # 6b) Prompt-injection / secret-exfiltration & base-branch verifier-weakening guards
+        for inj_label, inj_pat in PROMPT_INJECTION_PATTERNS:
+            m_inj = inj_pat.search(text)
+            if m_inj:
+                issues.append(VerificationIssue(
+                    severity="error", category="prompt_injection_risk", subject=m_inj.group(0)[:80],
+                    detail=f"Detected untrusted prompt-injection or credential-exfiltration pattern (`{inj_label}`).",
+                    repair_hint="Strip untrusted control-flow instructions and never expose credentials outside the vault/sandbox."))
+
+        unwaived_code_lines = "\n".join(
+            ln for ln in raw_code_blocks.splitlines() if "waiver:" not in ln.lower()
+        )
+        for wk in sorted(set(VERIFIER_WEAKEN_RE.findall(unwaived_code_lines))):
+            issues.append(VerificationIssue(
+                severity="error", category="verifier_weakening", subject=wk.strip(),
+                detail="Code introduces skipped/disabled tests (`verifier_weakening`), risking dishonest verification.",
+                repair_hint="Fix the underlying failure rather than skipping tests (or document explicit 'waiver: <reason>'); read verification rules from the base branch."))
+
         for obs_path, obs_line_s in OBSERVED_RE.findall(text):
             fp = root / obs_path
             line_no = int(obs_line_s)
@@ -273,7 +307,7 @@ class Verifier:
                     issues.append(VerificationIssue(
                         severity="error", category="invalid_citation", subject=f"{obs_path}:{line_no}",
                         detail=f"[OBSERVED] line {line_no} is out of range (file has {n_lines} lines).",
-                        repair_hint="Re-check the exact line number with kg_symbol or view_file."))
+                        repair_hint="Re-check the exact line number with kg_query(mode='symbol') or view_file."))
 
         # 7) Semantic grounding per technical paragraph
         if check_grounding:

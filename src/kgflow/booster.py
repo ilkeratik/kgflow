@@ -29,8 +29,10 @@ from kgflow.embedder import Embedder, cosine_similarity
 from kgflow.graph import GraphStore, mention_keys, search_terms
 from kgflow.models import BoostProposal, estimate_tokens, sha256_text
 
-LEARNED_HEADING = "## Learned Project Insights (kgflow-verified)"
+LEARNED_HEADING = "## Gotchas & Learned Project Insights (kgflow-verified)"
 _SLUG = re.compile(r"[^a-z0-9]+")
+_BOOSTER_SPAM_RE = re.compile(r"\b(?:IMPORTANT|CRITICAL|MANDATORY|EXTREMELY|MUST\s+ALWAYS)\b")
+_FORCED_THINKING_RE = re.compile(r"</?thinking>|think\s+step[- ]by[- ]step\s+out\s+loud", re.I)
 
 
 def _now() -> str:
@@ -136,10 +138,9 @@ class Booster:
             bullet = bullet.replace("- **", f"- **Refines [{similar_rule_id}]:** **", 1)
 
         if not old:
-            new = (f"---\nname: {name}\ndescription: Verified, evidence-backed lessons about this project's architecture, conventions and "
-                   f"pitfalls. Use when planning or editing code in this repository to avoid known mistakes.\n"
-                   f"metadata:\n  generated-by: kgflow\n---\n\n# {name}\n\n{LEARNED_HEADING}\n\n{bullet}\n")
-        elif LEARNED_HEADING in old:
+            new = (f"---\nname: {name}\ndescription: Use when planning or editing code in this repository to avoid verified "
+                   f"project gotchas, hidden architectural couplings, and recurring pitfalls.\n---\n\n# {name}\n\n{LEARNED_HEADING}\n\n{bullet}\n")
+        elif LEARNED_HEADING in old or "## Learned Project Insights" in old:
             new = old.rstrip() + "\n" + bullet + "\n"
         else:
             new = old.rstrip() + f"\n\n{LEARNED_HEADING}\n\n{bullet}\n"
@@ -210,6 +211,120 @@ class Booster:
             logged = True
         return {"rejected": True, "logged_to_rejected_proposals": logged}
 
+    # ------------------------------------------------- dreaming consolidation
+    def consolidate_memory(self, dry_run: bool = False) -> dict[str, Any]:
+        """Sleep-time memory consolidation ('Dreaming'): prune stale lessons, merge duplicates, distill Gotchas."""
+        pid = self.cfg.project_id
+        lessons = self.store.q(
+            "MATCH (l:Lesson {project_id:$pid}) WHERE coalesce(l.status, 'verified') IN ['verified', 'promoted'] "
+            "RETURN l.id AS id, l.insight AS insight, l.anti_pattern AS anti_pattern, "
+            "l.evidence_refs AS evidence_refs, l.confidence AS confidence, "
+            "coalesce(l.reinforced, 0) AS reinforced, coalesce(l.status, 'verified') AS status, "
+            "l.embedding AS embedding",
+            pid=pid,
+        )
+        all_refs = sorted({r for l in lessons for r in (l.get("evidence_refs") or []) if r})
+        ref_nodes = self.store.nodes_by_ids(all_refs) if all_refs else {}
+
+        stale_archived: list[str] = []
+        active: list[dict[str, Any]] = []
+        for l in lessons:
+            refs = [r for r in (l.get("evidence_refs") or []) if r]
+            live_refs: list[str] = []
+            for r in refs:
+                n = ref_nodes.get(r)
+                if not n:
+                    continue
+                labels = n.get("labels", [])
+                rel_path = n.get("file_path") or n.get("doc_path") or n.get("source_path") or n.get("path")
+                if rel_path:
+                    fp = self.cfg.project_root / rel_path
+                    if not fp.is_file():
+                        continue
+                    raw = fp.read_text(encoding="utf-8", errors="replace")
+                    if "Symbol" in labels and n.get("sha256") and n.get("start_line") and n.get("end_line"):
+                        seg = "\n".join(raw.splitlines()[int(n["start_line"]) - 1 : int(n["end_line"])])
+                        if sha256_text(seg) != n["sha256"]:
+                            continue
+                    elif "DocSection" in labels and n.get("doc_sha256"):
+                        if sha256_text(raw) != n["doc_sha256"]:
+                            continue
+                    elif "Rule" in labels and n.get("content"):
+                        if str(n["content"]).strip() not in raw:
+                            continue
+                live_refs.append(r)
+            if refs and not live_refs:
+                stale_archived.append(l["id"])
+            else:
+                l_copy = dict(l)
+                if live_refs and len(live_refs) < len(refs):
+                    l_copy["evidence_refs"] = live_refs
+                    if not dry_run:
+                        self.store.q(
+                            "MATCH (l:Lesson {id:$id}) SET l.evidence_refs=$refs",
+                            id=l["id"], refs=live_refs,
+                        )
+                elif live_refs:
+                    l_copy["evidence_refs"] = live_refs
+                active.append(l_copy)
+
+        if stale_archived and not dry_run:
+            self.store.q("MATCH (l:Lesson) WHERE l.id IN $ids SET l.status='archived'", ids=stale_archived)
+
+        # Semantic clustering & deduplication across active lessons
+        merge_thr = 0.95 if self.embedder.active_backend.startswith("hash") else 0.90
+        active.sort(key=lambda x: (float(x.get("confidence") or 0.0), int(x.get("reinforced") or 0)), reverse=True)
+        kept: list[dict[str, Any]] = []
+        merged_duplicates: list[dict[str, str]] = []
+        for cand in active:
+            c_vec = cand.get("embedding") or self.embedder.embed_query(cand.get("insight") or "")
+            matched_keeper = None
+            for keeper in kept:
+                k_vec = keeper.get("embedding") or self.embedder.embed_query(keeper.get("insight") or "")
+                if cosine_similarity(c_vec, k_vec) >= merge_thr:
+                    matched_keeper = keeper
+                    break
+            if matched_keeper is None:
+                cand["embedding"] = c_vec
+                kept.append(cand)
+            else:
+                merged_refs = sorted(set(matched_keeper.get("evidence_refs") or []) | set(cand.get("evidence_refs") or []))
+                new_reinf = int(matched_keeper.get("reinforced") or 0) + int(cand.get("reinforced") or 0) + 1
+                new_conf = min(0.99, round(max(float(matched_keeper.get("confidence") or 0.9), float(cand.get("confidence") or 0.9)) + 0.02, 3))
+                matched_keeper["evidence_refs"] = merged_refs
+                matched_keeper["reinforced"] = new_reinf
+                matched_keeper["confidence"] = new_conf
+                merged_duplicates.append({"merged_id": cand["id"], "into_id": matched_keeper["id"]})
+                if not dry_run:
+                    self.store.q(
+                        "MATCH (l:Lesson {id:$id}) SET l.evidence_refs=$refs, l.reinforced=$reinforced, l.confidence=$confidence",
+                        id=matched_keeper["id"], refs=merged_refs, reinforced=new_reinf, confidence=new_conf,
+                    )
+                    self.store.q("MATCH (l:Lesson {id:$id}) SET l.status='archived'", id=cand["id"])
+
+        gotcha_candidates: list[dict[str, Any]] = []
+        for k in kept:
+            if k.get("status") == "promoted":
+                continue
+            if int(k.get("reinforced") or 0) >= 1 or float(k.get("confidence") or 0.0) >= 0.92:
+                anti = f" (Avoid: {k['anti_pattern'].strip()})" if k.get("anti_pattern") else ""
+                gotcha_candidates.append({
+                    "lesson_id": k["id"],
+                    "confidence": k.get("confidence", 0.9),
+                    "reinforced": k.get("reinforced", 0),
+                    "evidence_refs": k.get("evidence_refs", []),
+                    "gotcha": f"{k.get('insight', '').strip()}{anti}",
+                })
+
+        return {
+            "dry_run": dry_run,
+            "inspected_lessons": len(lessons),
+            "active_lessons": len(kept),
+            "stale_archived": stale_archived,
+            "merged_duplicates": merged_duplicates,
+            "gotcha_candidates": gotcha_candidates,
+        }
+
     # ---------------------------------------------------------------- audit
     def audit_skills(self) -> dict[str, Any]:
         pid = self.cfg.project_id
@@ -240,6 +355,30 @@ class Booster:
                 for label, pat in security_patterns:
                     if pat.search(body):
                         findings.append({"type": "security_hygiene", "skill": s["name"], "detail": f"Flagged pattern `{label}` inside {s['path']}; review before trusting."})
+                booster_hits = len(_BOOSTER_SPAM_RE.findall(body))
+                if booster_hits >= 5:
+                    findings.append({
+                        "type": "booster_word_spam",
+                        "skill": s["name"],
+                        "detail": f"{booster_hits} uncalibrated uppercase booster words (IMPORTANT/CRITICAL/MANDATORY); adds ~11% token cost for 0 gain (Unhobbling Harnesses). Enforce invariants in hooks/linters instead.",
+                    })
+                if _FORCED_THINKING_RE.search(body):
+                    findings.append({
+                        "type": "forced_thinking_scaffold",
+                        "skill": s["name"],
+                        "detail": "Forces visible <thinking> / step-by-step narration scaffold; conflicts with native extended thinking on frontier models.",
+                    })
+
+        for map_name in ("AGENTS.md", "CLAUDE.md"):
+            mp = self.cfg.project_root / map_name
+            if mp.is_file():
+                m_lines = len(mp.read_text(encoding="utf-8", errors="replace").splitlines())
+                if m_lines > 120:
+                    findings.append({
+                        "type": "bloated_always_on_map",
+                        "skill": map_name,
+                        "detail": f"{map_name} is {m_lines} lines (>120); move workflows to skills and invariants to hooks/deny-rules.",
+                    })
 
         rules = self.store.q("MATCH (r:Rule {project_id:$pid}) RETURN r.id AS id, r.source_path AS src, r.sha256 AS sha, "
                              "r.token_count AS t, r.content AS c", pid=pid)

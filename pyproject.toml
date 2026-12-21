@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kgflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hybrid Knowledge Graph Agentic Flow (Pandoc AST + Code AST + Neo4j 5) for Context Optimization, Zero-Hallucination Provenance, and Gated Skill/Instruction Boosting — Kilo Code & Platform Agnostic"
 readme = "README.md"
 requires-python = ">=3.11"

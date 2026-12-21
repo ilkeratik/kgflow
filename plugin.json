@@ -2,14 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "kgflow",
   "displayName": "KGFlow Hybrid Knowledge Graph",
-  "version": "0.1.0",
-  "description": "Local hybrid knowledge graph (Pandoc AST + Code AST + Rules/Skills + Git in Neo4j 5) exposed over MCP for token-optimized context packs, zero-hallucination citation verification, blast-radius analysis, and human-gated skill boosting.",
+  "version": "0.2.0",
+  "description": "Local hybrid knowledge graph (Pandoc AST + Code AST + Rules/Skills + Git in Neo4j 5) exposed over a 5-tool MCP surface for token-budgeted context packs, fail-loud source telemetry, anti-hallucination & prompt-injection verification, automation state bookmarks, dreaming memory consolidation, and human-gated skill boosting.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Build a token-budgeted context pack with kg_context and plan this change with [ref: ...] citations",
-    "Check the 2-hop blast radius of this symbol with kg_impact before editing",
-    "Verify my plan against the live knowledge graph using kg_verify and fix any issues",
-    "Audit our project skills and rules with kg_audit for duplication and token cost"
+    "Check the 2-hop blast radius with kg_query(mode='impact') and verify my plan with kg_verify",
+    "Consolidate stale or duplicate lessons and audit unhobbling skill hygiene via kg_learn"
   ],
   "author": {
     "name": "ilkeratik",

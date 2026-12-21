@@ -11,6 +11,7 @@ from kgflow.embedder import Embedder
 from kgflow.graph import GraphStore
 from kgflow.pipeline import Ingestor
 from kgflow.retriever import Retriever
+from kgflow.state import StateLedger
 from kgflow.verifier import Verifier
 
 
@@ -43,6 +44,10 @@ class Engine:
     @cached_property
     def booster(self) -> Booster:
         return Booster(self.cfg, self.store, self.embedder)
+
+    @cached_property
+    def state(self) -> StateLedger:
+        return StateLedger(self.cfg)
 
     def close(self) -> None:
         if "store" in self.__dict__:

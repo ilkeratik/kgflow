@@ -63,7 +63,8 @@ class KGFlowConfig:
     embedding_api_key: str = ""
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_api_key: str = ""
-    llm_model: str = "anthropic/claude-sonnet-4.5"
+    llm_model: str = "anthropic/claude-opus-5.6"
+    llm_effort: str = ""
     default_token_budget: int = 3200
     min_grounding_score: float = 0.20
     max_git_commits: int = 75
@@ -138,7 +139,8 @@ class KGFlowConfig:
             embedding_api_key=_get("KGFLOW_EMBEDDING_API_KEY", "embedding_api_key", ""),
             llm_base_url=_get("KGFLOW_LLM_BASE_URL", "llm_base_url", "https://openrouter.ai/api/v1"),
             llm_api_key=llm_api_key,
-            llm_model=_get("KGFLOW_LLM_MODEL", "llm_model", "anthropic/claude-sonnet-4.5"),
+            llm_model=_get("KGFLOW_LLM_MODEL", "llm_model", "anthropic/claude-opus-5.6"),
+            llm_effort=_get("KGFLOW_LLM_EFFORT", "llm_effort", ""),
             default_token_budget=int(_get("KGFLOW_DEFAULT_TOKEN_BUDGET", "default_token_budget", "3200")),
             min_grounding_score=float(_get("KGFLOW_MIN_GROUNDING_SCORE", "min_grounding_score", "0.20")),
             max_git_commits=int(_get("KGFLOW_MAX_GIT_COMMITS", "max_git_commits", "75")),
