@@ -128,3 +128,7 @@ kgflow audit | stats | boost list|show|apply|reject <id>
 - **Token efficiency.** A utility-per-token greedy knapsack degrades items from full to skeleton. Rules are capped at 30% of the budget, a skeleton reserve is kept, and methods already contained in a packed class are skipped.
 - **Pluggability.** The Python parser is exact (stdlib `ast`). Other languages use a brace/indent-aware structural extractor, and the schema is stable, so tree-sitter can be swapped in later.
 - **Safety.** MCP never exposes "apply boost". Apply refuses if the target file changed since staging (Gate 4).
+
+---
+
+Built by [İlker Atik](https://ilkeratik.com).
